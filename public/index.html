@@ -838,6 +838,7 @@ const BASE_VERSION='shalom-4425-v3';
 
 /* ---------- state ---------- */
 let CATALOG=[];          // {ean,desc,tam}
+let CAT_LOADED=false;    // true só quando o cadastro foi lido do servidor com sucesso. Impede regravar/apagar numa sessão que não carregou.
 let byEan={}, byCod={}, byEanN={}, byCodN={};
 let counts={};           // key -> {key,code,ean,desc,tam,qty,found}
 let order=[];            // keys, recent first
@@ -860,8 +861,13 @@ let SALDO={};          // saldo vivo por código de produto
 let MOV=[];            // movimentações: {t,tipo,doc,linhas,total}
 let ALLOC={};          // alocação almoxarifado: cod -> vaga
 let VAGAS=[];          // vagas cadastradas (códigos válidos)
-async function loadSaldo(){const s=await store.get(K_SALDO);if(s&&s.version===STOCK_VERSION&&s.map)SALDO=s.map;else{SALDO=Object.assign({},SALDO_SEED);await store.set(K_SALDO,{version:STOCK_VERSION,map:SALDO});}}
-async function persistSaldo(){await store.set(K_SALDO,{version:STOCK_VERSION,map:SALDO});}
+let SALDO_LOADED=false;
+async function loadSaldo(){const r=await store.getSafe(K_SALDO);
+  if(!r.ok){SALDO_LOADED=false;SALDO={};return;} // falha de leitura: não semeia nem regrava
+  SALDO_LOADED=true;const s=r.value;
+  if(s&&s.version===STOCK_VERSION&&s.map)SALDO=s.map;
+  else{SALDO=Object.assign({},SALDO_SEED);await store.set(K_SALDO,{version:STOCK_VERSION,map:SALDO});}}
+async function persistSaldo(){if(!SALDO_LOADED){toast('O estoque não carregou direito — não vou salvar para não apagar os dados. Recarregue a página.','err');return;}await store.set(K_SALDO,{version:STOCK_VERSION,map:SALDO});}
 function moveSaldo(cod,delta){cod=String(cod).trim();SALDO[cod]=(SALDO[cod]||0)+delta;if(SALDO[cod]<=0)delete SALDO[cod];}
 async function loadMov(){MOV=(await store.get(K_MOV))||[];}
 async function logMov(tipo,doc,linhas){MOV.unshift({t:Date.now(),tipo,doc,linhas,total:linhas.reduce((a,l)=>a+(l.qtd||0),0)});if(MOV.length>300)MOV=MOV.slice(0,300);await store.set(K_MOV,MOV);}
@@ -1021,7 +1027,11 @@ async function applyInvSaldo(items){
 }
 
 /* ---------- CADASTRO ---------- */
-async function persistCatalog(){const ok=await store.set(K_CAT,{CATALOG});if(!ok)toast('Cadastro grande: ficará só nesta sessão.','warn');$('#cat-status').textContent=CATALOG.length?('Cadastro: '+fmt(CATALOG.length)+' itens'):'Nenhum item cadastrado';}
+async function persistCatalog(){
+  // Não salva se o cadastro não carregou direito nesta sessão — senão uma sessão degradada
+  // sobrescreveria o servidor com dados vazios/incompletos.
+  if(!CAT_LOADED){toast('O cadastro não carregou direito — não vou salvar para não apagar os dados do servidor. Recarregue a página.','err');return false;}
+  const ok=await store.set(K_CAT,{CATALOG});if(!ok)toast('Cadastro grande: ficará só nesta sessão.','warn');$('#cat-status').textContent=CATALOG.length?('Cadastro: '+fmt(CATALOG.length)+' itens'):'Nenhum item cadastrado';return ok;}
 function addProduct(){
   const ean=$('#p-code').value.trim(), cod=$('#p-cod').value.trim(), desc=$('#p-desc').value.trim(), tam=$('#p-tam').value.trim();
   if(!ean&&!cod){toast('Informe o código de barras ou o código do produto','warn');$('#p-code').focus();return;}
@@ -3325,13 +3335,25 @@ let APP_STARTED=false;
 async function startApp(){
   if(APP_STARTED)return; APP_STARTED=true;
   detectLojaUser();
-  const cat=await store.get(K_CAT);
-  // Nunca sobrescreve o cadastro importado. A base embutida só serve de semente quando NÃO há cadastro salvo.
-  if(cat&&cat.CATALOG&&cat.CATALOG.length){CATALOG=cat.CATALOG;}
-  else if(BASE.length){CATALOG=BASE.slice();await store.set(K_CAT,{CATALOG});await store.set(K_BV,BASE_VERSION);}
-  else{CATALOG=[];}
-  buildIndex();
-  $('#cat-status').textContent='Cadastro: '+fmt(CATALOG.length)+' itens';
+  // IMPORTANTE: distingue "servidor vazio" de "falha de leitura".
+  // store.get devolve null nos dois casos; se tratássemos falha como vazio, resetaríamos
+  // o cadastro para a BASE (que NÃO tem fornecedor) e regravaríamos por cima — apagando
+  // fornecedor/custo de todos. Por isso usamos getSafe: só semeia a BASE quando a leitura
+  // deu certo E veio vazia. Em falha, não mexe em nada e bloqueia gravação nesta sessão.
+  const catR=await store.getSafe(K_CAT);
+  if(!catR.ok){
+    CAT_LOADED=false;CATALOG=[];buildIndex();
+    $('#cat-status').textContent='⚠ cadastro não carregou — recarregue a página';
+    toast('Não consegui carregar o cadastro do servidor agora. Para não apagar nada, esta sessão não vai salvar o cadastro até você recarregar a página.','err');
+  } else {
+    CAT_LOADED=true;
+    const cat=catR.value;
+    if(cat&&cat.CATALOG&&cat.CATALOG.length){CATALOG=cat.CATALOG;}
+    else if(BASE.length){CATALOG=BASE.slice();await store.set(K_CAT,{CATALOG});await store.set(K_BV,BASE_VERSION);}
+    else{CATALOG=[];}
+    buildIndex();
+    $('#cat-status').textContent='Cadastro: '+fmt(CATALOG.length)+' itens';
+  }
   const sess=await store.get(K_SESS);if(sess){counts=sess.counts||{};order=sess.order||[];reads=sess.reads||[];blocked=sess.blocked||0;if(sess.invId&&$('#inv-id'))$('#inv-id').value=sess.invId;if(sess.origin){curOrigin={id:sess.origin,label:sess.invId||''};}}
   const hist=await store.get(K_HIST);if(hist&&Array.isArray(hist))SAVED=hist;
   await loadSaldo();await loadMov();await loadAlloc();await loadVagas();await loadDist();await loadVendas();await loadLojaEst();await loadEnt();await loadRdist();await loadPick();
