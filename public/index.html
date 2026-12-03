@@ -832,6 +832,7 @@ const store={
   async getMulti(keys){try{const r=await fetch('/api/kv-multi',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},authHeaders()),body:JSON.stringify({keys})});if(r.status===401){onAuthFail();return {ok:false,values:{}};}if(!r.ok)return {ok:false,values:{}};const j=await r.json();return {ok:true,values:(j&&j.values)||{}};}catch(e){return {ok:false,values:{}};}}
 };
 const K_CAT='inv_catalog_v2', K_SESS='inv_session_v2', K_HIST='inv_history_v1', K_BV='inv_base_version';
+const K_FORN='inv_fornmap_v1';
 const K_SALDO='inv_saldo_v1', K_MOV='inv_mov_v1', K_ALLOC='inv_alloc_v2', K_VAGAS='inv_vagas_v1';
 const STOCK_VERSION='cd-2026-06-23-v1';
 const BASE_VERSION='shalom-4425-v3';
@@ -839,6 +840,10 @@ const BASE_VERSION='shalom-4425-v3';
 /* ---------- state ---------- */
 let CATALOG=[];          // {ean,desc,tam}
 let CAT_LOADED=false;    // true só quando o cadastro foi lido do servidor com sucesso. Impede regravar/apagar numa sessão que não carregou.
+// Mapa de fornecedor por código, guardado SEPARADO do cadastro. Nunca é resetado pela BASE.
+// Acumula o fornecedor real vindo de qualquer arquivo (vendas/inventário) e o buildIndex
+// usa ele para preencher o fornecedor — então mesmo que o cadastro volte à BASE, o fornecedor reaparece.
+let FORNMAP={}, FORNMAP_LOADED=false;
 let byEan={}, byCod={}, byEanN={}, byCodN={};
 let counts={};           // key -> {key,code,ean,desc,tam,qty,found}
 let order=[];            // keys, recent first
@@ -885,7 +890,14 @@ function buildIndex(){byEan={};byCod={};byEanN={};byCodN={};
   CATALOG.forEach(p=>{const es=p.eans||(p.ean?[p.ean]:[]);es.forEach(e=>{if(e){const k=String(e).trim();byEan[k]=p;const n=normCode(k);if(n&&!byEanN[n])byEanN[n]=p;}});if(p.cod){const c=String(p.cod).trim();byCod[c]=p;const cn=normCode(c);if(cn&&!byCodN[cn])byCodN[cn]=p;}});
   // passe 2: referência como alias de leitura (fornecedores que etiquetam pela referência), só onde não conflita
   CATALOG.forEach(p=>{if(p.ref){const k=String(p.ref).trim();if(k){if(!byEan[k])byEan[k]=p;const n=normCode(k);if(n&&!byEanN[n]&&!byCodN[n])byEanN[n]=p;}}});
+  // passe 3: preenche o fornecedor a partir do FORNMAP (sobrevive a reset do cadastro)
+  if(FORNMAP){CATALOG.forEach(p=>{if(p.cod&&fornPlaceholder(p.forn)){const f=FORNMAP[String(p.cod).trim()];if(f)p.forn=f;}});}
 }
+// Guarda no FORNMAP todo fornecedor REAL informado (acumula; nunca remove).
+function fornMapPut(cod,forn){if(!cod||!forn||fornPlaceholder(forn))return false;cod=String(cod).trim();if(FORNMAP[cod]===forn)return false;FORNMAP[cod]=forn;return true;}
+function fornMapMergeFromCatalog(){let ch=0;CATALOG.forEach(p=>{if(p.cod&&p.forn&&!fornPlaceholder(p.forn)){if(fornMapPut(p.cod,p.forn))ch++;}});return ch;}
+async function loadFornMap(){const r=await store.getSafe(K_FORN);if(!r.ok){FORNMAP_LOADED=false;return;}FORNMAP_LOADED=true;FORNMAP=(r.value&&r.value.map)||{};}
+async function persistFornMap(){if(!FORNMAP_LOADED)return;await store.set(K_FORN,{map:FORNMAP});}
 function lookup(code){code=String(code).trim();if(byEan[code])return byEan[code];if(byCod[code])return byCod[code];const n=normCode(code);return byEanN[n]||byCodN[n]||null;}
 function catId(p){return p.cod||p.ean||(p.eans&&p.eans[0])||'';}
 function findCat(id){id=String(id).trim();if(byCod[id])return byCod[id];if(byEan[id])return byEan[id];const n=normCode(id);return byCodN[n]||byEanN[n]||null;}
@@ -893,7 +905,7 @@ function findCat(id){id=String(id).trim();if(byCod[id])return byCod[id];if(byEan
 function fornPlaceholder(f){f=String(f||'').trim().toLowerCase();if(!f)return true;if(f.indexOf('geral')>=0)return true;return ['diversos','outros','varios','vários','sem fornecedor','nao definido','não definido','n/d','nd','-','.'].indexOf(f)>=0;}
 // O arquivo de vendas vem agrupado pelo fornecedor REAL. Usa ele para curar o cadastro:
 // corrige "GERAL" para o fornecedor certo e preenche custo/venda quando faltam.
-function mergeVendasCatalog(info){if(!info)return 0;let ch=0;Object.keys(info).forEach(cod=>{const vi=info[cod]||{};const p=byCod[cod]||byCodN[normCode(cod)];if(!p)return;if(vi.forn&&!fornPlaceholder(vi.forn)&&fornPlaceholder(p.forn)){p.forn=vi.forn;ch++;}if(vi.custo>0&&!(p.custo>0)){p.custo=vi.custo;ch++;}if(vi.venda>0&&!(p.venda>0)){p.venda=vi.venda;ch++;}});if(ch){buildIndex();persistCatalog();}return ch;}
+function mergeVendasCatalog(info){if(!info)return 0;let ch=0,fch=0;Object.keys(info).forEach(cod=>{const vi=info[cod]||{};if(fornMapPut(cod,vi.forn))fch++;const p=byCod[cod]||byCodN[normCode(cod)];if(!p)return;if(vi.forn&&!fornPlaceholder(vi.forn)&&fornPlaceholder(p.forn)){p.forn=vi.forn;ch++;}if(vi.custo>0&&!(p.custo>0)){p.custo=vi.custo;ch++;}if(vi.venda>0&&!(p.venda>0)){p.venda=vi.venda;ch++;}});if(fch)persistFornMap();if(ch){buildIndex();persistCatalog();}return ch;}
 function fmt(n){return (n||0).toLocaleString('pt-BR');}
 function toast(m,t=''){const e=document.createElement('div');e.className='toast '+t;e.textContent=(t==='ok'?'✓ ':t==='err'?'✕ ':t==='warn'?'! ':'')+m;$('#toast').appendChild(e);setTimeout(()=>{e.style.transition='.3s';e.style.opacity='0';setTimeout(()=>e.remove(),300);},2000);}
 function tone(f,d,type,g){try{const c=new(window.AudioContext||window.webkitAudioContext)();const o=c.createOscillator(),ga=c.createGain();o.type=type;o.frequency.value=f;ga.gain.value=g;o.connect(ga);ga.connect(c.destination);o.start();setTimeout(()=>{o.stop();c.close();},d);}catch(e){}}
@@ -1261,11 +1273,12 @@ function confirmImport(){
     CATALOG=[];buildIndex();
   }
   let add=0,upd=0;prev.forEach(p=>{
+    fornMapPut(p.cod,p.forn);
     const ex=(p.cod&&byCod[p.cod])||(p.ean&&byEan[p.ean]);
-    if(ex){ex.desc=p.desc;ex.tam=p.tam;if(p.cod)ex.cod=p.cod;if(p.forn)ex.forn=p.forn;if(p.ref)ex.ref=p.ref;if(p.eans){ex.eans=p.eans;ex.ean=p.eans[0]||ex.ean;}else if(p.ean){ex.eans=ex.eans||[];if(!ex.eans.includes(p.ean))ex.eans.push(p.ean);ex.ean=ex.eans[0];}upd++;}
+    if(ex){ex.desc=p.desc;ex.tam=p.tam;if(p.cod)ex.cod=p.cod;if(p.forn&&(!fornPlaceholder(p.forn)||fornPlaceholder(ex.forn)))ex.forn=p.forn;if(p.ref)ex.ref=p.ref;if(p.eans){ex.eans=p.eans;ex.ean=p.eans[0]||ex.ean;}else if(p.ean){ex.eans=ex.eans||[];if(!ex.eans.includes(p.ean))ex.eans.push(p.ean);ex.ean=ex.eans[0];}upd++;}
     else{CATALOG.push({cod:p.cod||'',ean:(p.eans&&p.eans[0])||p.ean||'',eans:p.eans||(p.ean?[p.ean]:[]),desc:p.desc||'',tam:p.tam||'',forn:p.forn||'',ref:p.ref||''});add++;}
   });
-  buildIndex();persistCatalog();renderCatalog();
+  persistFornMap();buildIndex();persistCatalog();renderCatalog();
   if(onContagem())renderCount();
   imp=null;$('#mapcard').style.display='none';$('#map-cols').style.display='';
   const comForn=CATALOG.filter(x=>x.forn).length;
@@ -2947,10 +2960,10 @@ function onLojaEstFile(ev){
     let fornUpd=0;
     try{const prods=processRegistroInventario(aoa);
       if(prods&&prods.length){
-        prods.forEach(p=>{const ex=(p.cod&&byCod[p.cod])||(p.ean&&byEan[p.ean]);
-          if(ex){if(p.forn){if(ex.forn!==p.forn)fornUpd++;ex.forn=p.forn;}if(!ex.desc&&p.desc)ex.desc=p.desc;if(!ex.tam&&p.tam)ex.tam=p.tam;if(p.ref&&!ex.ref)ex.ref=p.ref;if(p.eans&&p.eans.length){ex.eans=ex.eans||[];p.eans.forEach(e=>{if(e&&!ex.eans.includes(e))ex.eans.push(e);});if(!ex.ean&&ex.eans[0])ex.ean=ex.eans[0];}}
-          else{CATALOG.push({cod:p.cod||'',ean:(p.eans&&p.eans[0])||'',eans:p.eans||[],desc:p.desc||'',tam:p.tam||'',forn:p.forn||'',ref:p.ref||''});if(p.forn)fornUpd++;}});
-        buildIndex();await persistCatalog();if(typeof renderCatalog==='function')renderCatalog();
+        prods.forEach(p=>{if(fornMapPut(p.cod,p.forn))fornUpd++;const ex=(p.cod&&byCod[p.cod])||(p.ean&&byEan[p.ean]);
+          if(ex){if(p.forn&&(!fornPlaceholder(p.forn)||fornPlaceholder(ex.forn)))ex.forn=p.forn;if(!ex.desc&&p.desc)ex.desc=p.desc;if(!ex.tam&&p.tam)ex.tam=p.tam;if(p.ref&&!ex.ref)ex.ref=p.ref;if(p.eans&&p.eans.length){ex.eans=ex.eans||[];p.eans.forEach(e=>{if(e&&!ex.eans.includes(e))ex.eans.push(e);});if(!ex.ean&&ex.eans[0])ex.ean=ex.eans[0];}}
+          else{CATALOG.push({cod:p.cod||'',ean:(p.eans&&p.eans[0])||'',eans:p.eans||[],desc:p.desc||'',tam:p.tam||'',forn:p.forn||'',ref:p.ref||''});}});
+        await persistFornMap();buildIndex();await persistCatalog();if(typeof renderCatalog==='function')renderCatalog();
       }
     }catch(e){}
     renderDivEnt();if(typeof renderEstoque==='function')renderEstoque();if(typeof renderRdist==='function')renderRdist();if(typeof renderDist==='function')renderDist();if(typeof renderStats==='function')renderStats();if(typeof renderCount==='function'&&typeof onContagem==='function'&&onContagem())renderCount();
@@ -3340,6 +3353,7 @@ async function startApp(){
   // o cadastro para a BASE (que NÃO tem fornecedor) e regravaríamos por cima — apagando
   // fornecedor/custo de todos. Por isso usamos getSafe: só semeia a BASE quando a leitura
   // deu certo E veio vazia. Em falha, não mexe em nada e bloqueia gravação nesta sessão.
+  await loadFornMap(); // carrega o mapa de fornecedor ANTES (resiliente; não reseta em falha)
   const catR=await store.getSafe(K_CAT);
   if(!catR.ok){
     CAT_LOADED=false;CATALOG=[];buildIndex();
@@ -3351,7 +3365,9 @@ async function startApp(){
     if(cat&&cat.CATALOG&&cat.CATALOG.length){CATALOG=cat.CATALOG;}
     else if(BASE.length){CATALOG=BASE.slice();await store.set(K_CAT,{CATALOG});await store.set(K_BV,BASE_VERSION);}
     else{CATALOG=[];}
-    buildIndex();
+    // Reconcilia: guarda no FORNMAP qualquer fornecedor real que o cadastro já tenha (protege contra reset futuro)
+    if(FORNMAP_LOADED){const ch=fornMapMergeFromCatalog();if(ch)await persistFornMap();}
+    buildIndex(); // já preenche o fornecedor a partir do FORNMAP
     $('#cat-status').textContent='Cadastro: '+fmt(CATALOG.length)+' itens';
   }
   const sess=await store.get(K_SESS);if(sess){counts=sess.counts||{};order=sess.order||[];reads=sess.reads||[];blocked=sess.blocked||0;if(sess.invId&&$('#inv-id'))$('#inv-id').value=sess.invId;if(sess.origin){curOrigin={id:sess.origin,label:sess.invId||''};}}
